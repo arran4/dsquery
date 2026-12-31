@@ -13,10 +13,8 @@ on:
       - 'v*.*.*-beta*'
       - 'test-*'
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, closed]
+    types: [opened, synchronize, reopened, ready_for_review]
     branches: [main, master]
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       mode:
@@ -46,7 +44,6 @@ on:
         type: boolean
   schedule:
     - cron: '17 3 1 * *'
-    - cron: '41 2 * * *'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
@@ -66,9 +63,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       run_code_checks: ${{ steps.route.outputs.run_code_checks }}
-      run_pr_meta_checks: ${{ steps.route.outputs.run_pr_meta_checks }}
-      run_cleanup: ${{ steps.route.outputs.run_cleanup }}
-      run_release: ${{ steps.route.outputs.run_release }}
       is_monthly: ${{ steps.route.outputs.is_monthly }}
       is_nightly: ${{ steps.route.outputs.is_nightly }}
     steps:
@@ -78,9 +72,6 @@ jobs:
           set -euo pipefail
 
           run_code_checks=false
-          run_pr_meta_checks=false
-          run_cleanup=false
-          run_release=false
           is_monthly=false
           is_nightly=false
 
@@ -89,21 +80,10 @@ jobs:
               run_code_checks=true
               ;;
             pull_request)
-              if [[ "${{ github.event.action }}" == "closed" ]]; then
-                run_cleanup=true
-              else
-                run_pr_meta_checks=true
-                run_code_checks=true
-              fi
-              ;;
-            release)
-              run_release=true
+              run_code_checks=true
               ;;
             workflow_dispatch)
               run_code_checks=true
-              if [[ "${{ inputs.mode }}" == release-* ]]; then
-                run_release=true
-              fi
               if [[ "${{ inputs.mode }}" == "monthly-maintenance" ]]; then
                 is_monthly=true
               fi
@@ -116,16 +96,10 @@ jobs:
               if [[ "${{ github.event.schedule }}" == "17 3 1 * *" ]]; then
                 is_monthly=true
               fi
-              if [[ "${{ github.event.schedule }}" == "41 2 * * *" ]]; then
-                is_nightly=true
-              fi
               ;;
           esac
 
           echo "run_code_checks=$run_code_checks" >> "$GITHUB_OUTPUT"
-          echo "run_pr_meta_checks=$run_pr_meta_checks" >> "$GITHUB_OUTPUT"
-          echo "run_cleanup=$run_cleanup" >> "$GITHUB_OUTPUT"
-          echo "run_release=$run_release" >> "$GITHUB_OUTPUT"
           echo "is_monthly=$is_monthly" >> "$GITHUB_OUTPUT"
           echo "is_nightly=$is_nightly" >> "$GITHUB_OUTPUT"
 
@@ -263,7 +237,7 @@ jobs:
   gitleaks:
     name: Secret scan
     needs: [route, discover]
-    if: ${{ needs.route.outputs.run_cleanup != 'true' && (needs.route.outputs.is_nightly == 'true' || needs.route.outputs.is_monthly == 'true') }}
+    if: ${{ needs.route.outputs.is_nightly == 'true' || needs.route.outputs.is_monthly == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -276,7 +250,7 @@ jobs:
   dependency-review:
     name: Dependency review (public/full)
     needs: [route, discover]
-    if: ${{ needs.discover.outputs.profile == 'public' && github.event_name == 'pull_request' && github.event.action != 'closed' }}
+    if: ${{ needs.discover.outputs.profile == 'public' && github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/dependency-review-action@v4
@@ -372,28 +346,10 @@ jobs:
             --head "$BRANCH" \
             --label "ci-autofix"
 
-  cleanup-autofix-prs:
-    name: Cleanup autofix PRs on parent close
-    needs: [route]
-    if: ${{ needs.route.outputs.run_cleanup == 'true' }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PARENT_PR: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          gh pr list --state open --search "label:ci-autofix in:title" --json number,headRefName,body | \
-            jq -r '.[] | select(.body | contains("Parent-PR: '"$PARENT_PR"'")) | [.number, .headRefName] | @tsv' | \
-            while IFS=$'\t' read -r pr branch; do
-              gh pr close "$pr" --comment "Closing auto-fix PR because parent PR #$PARENT_PR was closed."
-              git push origin --delete "$branch" || true
-            done
-
   manual-gh-release:
     name: Manual release creation
-    needs: [prepare-release-tag]
+    # Publication must wait for lint (through go-test), every matrix test and vet.
+    needs: [prepare-release-tag, go-test, go-vet]
     if: ${{ github.event_name == 'workflow_dispatch' && startsWith(inputs.mode, 'release-') }}
     runs-on: ubuntu-latest
     permissions:
