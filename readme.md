@@ -1,122 +1,97 @@
 # dsquery
 
-This is a simple "query builder / executor" for Google's Datastore.
+**Deprecated.** This repository is being retired because the official
+[Google Cloud Datastore Go SDK](https://pkg.go.dev/cloud.google.com/go/datastore)
+now supports the composite property filters that were the main motivation
+for dsquery. The final release contains this migration guide and leaves the
+existing Go API and behaviour unchanged. Existing versions remain available;
+no further feature or maintenance releases are planned.
 
-For the moment it is simple, but I would like to build it out with some better features.
+## Migrating to the Datastore SDK
 
-The primary purpose right now is to make some go based queries more readable or at least more consistent especially.
+The SDK already used by dsquery, `cloud.google.com/go/datastore v1.21.0`,
+supports `Query.FilterEntity`, `PropertyFilter`, `AndFilter` and `OrFilter`.
+For queries against one kind, use these directly. The following replaces the
+old examples for orange or red fruits, optionally restricted to producers
+in China or the USA.
 
-## How it works
-
-All this library does is provide wrappers which can be used to wrap existing datastore queries.
-
-It allows you to preform operations like "and" or "or" between two queries
-in a more standard way.
-
-It runs key-only queries meaning you will need to query the keys with the resulting query
-yourself with a GetMulti.
-
-## Examples
-
-For a runnable demonstration, see the command in [cmd/dsquery-example](cmd/dsquery-example).
-
-Given this data structure:
 ```go
 package example
 
 import (
+	"context"
+
 	"cloud.google.com/go/datastore"
 )
 
-const (
-	FruitKind = "Fruit"
-)
+const FruitKind = "Fruit"
 
 type Fruit struct {
-	DSKey         *datastore.Key `datastore:"__key__"`
-	Name          string         `datastore:",noindex"`
-	Color         string
-	Producers     []string
+	DSKey     *datastore.Key `datastore:"__key__"`
+	Name      string         `datastore:",noindex"`
+	Color     string
+	Producers []string
+}
+
+func FindFruit(ctx context.Context, client *datastore.Client, restrictProducers bool) ([]Fruit, error) {
+	q := datastore.NewQuery(FruitKind).FilterEntity(datastore.OrFilter{
+		Filters: []datastore.EntityFilter{
+			datastore.PropertyFilter{FieldName: "Color", Operator: "=", Value: "Orange"},
+			datastore.PropertyFilter{FieldName: "Color", Operator: "=", Value: "Red"},
+		},
+	})
+	if restrictProducers {
+		// Multiple FilterEntity calls are combined with AND.
+		q = q.FilterEntity(datastore.OrFilter{
+			Filters: []datastore.EntityFilter{
+				datastore.PropertyFilter{FieldName: "Producers", Operator: "=", Value: "China"},
+				datastore.PropertyFilter{FieldName: "Producers", Operator: "=", Value: "USA"},
+			},
+		})
+	}
+
+	var fruits []Fruit
+	_, err := client.GetAll(ctx, q, &fruits)
+	return fruits, err
 }
 ```
 
-And the data
+Use `q.KeysOnly()` and `client.GetAll(ctx, q.KeysOnly(), nil)` if only the
+keys are needed. Otherwise the native query retrieves entities in one
+operation rather than issuing multiple keys-only queries, merging their
+results, then using GetMulti. Datastore indexes and
+[query restrictions](https://docs.cloud.google.com/datastore/docs/concepts/queries)
+still apply.
 
-| Key | Name | Color | Producers |
-| --- | --- | --- | --- |
-| `123` | `Potato` | `Brown` | `[Ireland, Peru, Scotland]` |
-| `234` | `Orange` | `Orange` | `[USA, Brazil, China]` |
-| `345` | `Chilli` | `Red` | `[Mexico, Turkey, China]` |
+## What does not migrate directly?
 
-Say for the query:
-* All Fruits that are Orange or Red
-```go
-    fruitQuery := &dsquery.Or{
-        Name: "root fruit query",
-		Queries:    []*datastore.Query{
-            datastore.NewQuery(FruitKind).FilterField("Color", "=", "Orange"),
-            datastore.NewQuery(FruitKind).FilterField("Color", "=", "Red"),
-        },
-		SubQueries: nil,
-    }
+dsquery operates on independently executed sets of complete entity keys;
+native composite filters operate on properties of an entity. These are
+not always equivalent.
 
-	keys, err := fruitQuery.Query(dsClient, request.Context())
-    if err != nil {
-        logger.Errorf("Query error %v", err)
-        return
-    }
+- `Or` can union results from different kinds. Keep separate native queries
+  and deduplicate their keys in the application if this is needed. It is
+  not a join; entity retrieval must handle the different kinds.
+- `And` intersects complete keys. If the queries have independent limits,
+  ordering, or cursor boundaries, retain that distinction; native AND
+  does not reproduce an intersection of separately limited results.
+- `Not` unions its positive Queries then subtracts its SubQueries. Use
+  separate keys-only queries and explicit set difference when necessary;
+  native negative property operators have
+  [combination restrictions](https://docs.cloud.google.com/datastore/docs/reference/data/rest/v1/Query)
+  and are not arbitrary result-set subtraction.
+- `Cached` provides per-instance TTL caching of key results, not a cache
+  provided by native query filtering. If replacing it, scope the cache to
+  the correct client, query and tenant, and decide its expiry and
+  invalidation deliberately.
 
-	logger.Infof("Running GetMulti for %d fruit", len(keys))
-	fruits := make([]*Fruit, len(keys), len(keys))
-	if err := dsClient.GetMulti(request.Context(), keys, fruits); err != nil {
-		logger.Errorf("GetMulti error %v", err)
-		return err
-	}
+Set results are unordered; the library does not provide global pagination,
+cross-kind joins, or a shared transaction snapshot automatically. Independent
+queries can cost extra reads and memory. Continue using a pinned dsquery
+version if its set-operation behaviour is required while migrating.
 
-```
-Should return: ```Orange and Chilli```
-
-Say for the query:
-* All Fruits that are (Orange or Red) AND (Grown in China OR USA)
-```go
-    fruitQuery := &dsquery.And{
-        Name: "root fruit query",
-        Queries:    []*datastore.Query{},
-        SubQueries: []dsquery.Query{
-            &dsquery.Or{
-                Name: "color query",
-                Queries:    []*datastore.Query{
-                datastore.NewQuery(FruitKind).FilterField("Color", "=", "Orange"),
-                datastore.NewQuery(FruitKind).FilterField("Color", "=", "Red"),
-            },
-            &dsquery.Or{
-                Name: "country query",
-                Queries:    []*datastore.Query{
-                datastore.NewQuery(FruitKind).FilterField("Producers", "=", "USA"),
-                datastore.NewQuery(FruitKind).FilterField("Producers", "=", "China"),
-            },
-        },
-    }
-
-	keys, err := fruitQuery.Query(dsClient, request.Context())
-    if err != nil {
-        logger.Errorf("Query error %v", err)
-        return
-    }
-
-	logger.Infof("Running GetMulti for %d fruit", len(keys))
-	fruits := make([]*Fruit, len(keys), len(keys))
-	if err := dsClient.GetMulti(request.Context(), keys, fruits); err != nil {
-		logger.Errorf("GetMulti error %v", err)
-		return err
-	}
-
-```
-Should return: ```Orange and Chilli```
-
-# Notes
-
-Happy to receive PRs.. Especially around documentation and testing.
+The original API remains `Query(ctx, dsClient)`, returning keys. The
+[existing demonstration](cmd/dsquery-example) remains available for reference.
 
 ## License
 
